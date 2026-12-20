@@ -13,6 +13,7 @@
   const HOVER_EXIT_DELAY = 500;
   const JUMP_GAP = 24; // Clear the shadow below ChatGPT's header.
   const ROW = 36;
+  const RECENT_LIMIT = 25;
 
   // Keep ChatGPT's styles and event targets separate from ChatGPT Finder.
   const host = document.createElement("div");
@@ -64,11 +65,12 @@
     aside {
       --inset: 10px;
       --outline-color: #B7A7D4;
-      --page-height: min(var(--full-height), ${11 * ROW}px, round(down, max(${ROW}px, 100dvh - 96px), ${ROW}px));
+      --extra: 0px;
+      --page-height: min(var(--full-height), ${11 * ROW}px, round(down, max(${ROW}px, 100dvh - 96px - var(--extra)), ${ROW}px));
       position: absolute;
       right: 100%;
       top: 50%;
-      transform: translateY(calc(-33px - var(--page-height) / 2));
+      transform: translateY(calc(-33px - (var(--page-height) + var(--extra)) / 2));
       width: min(390px, calc(100vw - 64px));
       box-sizing: border-box;
       padding: 8px 4px 8px 7px;
@@ -77,7 +79,7 @@
       border-radius: 16px;
       box-shadow: 0 5px 24px #0002;
     }
-    header { display: flex; align-items: center; gap: 10px; padding: 2px 8px 8px 0 }
+    header { display: flex; align-items: center; gap: 7px; padding: 2px 8px 8px 0 }
     header input, header button { height: 38px }
     header button:disabled { opacity: .5; cursor: default }
     header button {
@@ -85,6 +87,8 @@
       width: auto; font-size: 12px; white-space: nowrap;
       padding: 0 7px; background: var(--hover);
     }
+    header button:first-of-type { min-width: 88px }
+    header button:last-of-type { min-width: 62px }
     output { font-size: 12px; line-height: 1; opacity: .75; white-space: nowrap; font-variant-numeric: tabular-nums }
     input {
       display: block;
@@ -154,6 +158,12 @@
       nav { width: 20px }
       nav > button { padding-inline: 4px }
     }
+    @media (max-width: 435px) {
+      aside { --extra: 45px; width: calc(100vw - 30px) }
+      header { flex-wrap: wrap }
+      header input { flex: 0 0 100% }
+      output { flex: 1; text-align: center }
+    }
   `;
 
   const rail = element("nav", root);
@@ -168,8 +178,10 @@
   const header = element("header", menu);
   const filter = element("input", header);
   const count = element("output", header);
+  const recent = element("button", header);
   const load = element("button", header);
-  load.textContent = "Load all";
+  recent.textContent = "Load Last 25";
+  load.textContent = "Load All";
   count.ariaLabel = "Questions";
   filter.type = "search";
   filter.placeholder = "Filter prompts...";
@@ -187,11 +199,13 @@
   let lastThread;
   let nextKey = 0;
   let loader;
+  let recentOnly = false;
   let jumpTimer;
   let jumpKey;
   let head;
   let tail;
   let turns = [];
+  let mounted = [];
   let scroller;
   let reverseScroll = false;
   let active = -1;
@@ -273,6 +287,7 @@
       }
       seen.add(item);
     }
+    mounted = [...seen];
     // A new page of history can replace every mounted row at once. Without
     // an overlapping message, use the added height to locate the previous batch.
     if (loader?.seeking) {
@@ -304,9 +319,9 @@
     return value.trim().replace(/\s+/g, " ").toLowerCase();
   }
 
-  function matchingIndices(term) {
+  function matchingIndices(term, first) {
     const indices = [];
-    for (let i = 0; i < turns.length; i++) {
+    for (let i = first; i < turns.length; i++) {
       if (!term || turns[i].title.toLowerCase().includes(term)) indices.push(i);
     }
     return indices;
@@ -324,9 +339,11 @@
 
   function refreshList(anchor) {
     query = normalize(filter.value);
-    results = matchingIndices(query);
-    count.textContent = query ? results.length + " / " + turns.length : String(turns.length);
-    menu.style.setProperty("--full-height", String(Math.max(1, turns.length) * ROW) + "px");
+    // Keep older entries in memory so Load All can restore the full list.
+    const total = recentOnly ? Math.min(RECENT_LIMIT, turns.length) : turns.length;
+    results = matchingIndices(query, turns.length - total);
+    count.textContent = query ? results.length + " / " + total : String(total);
+    menu.style.setProperty("--full-height", String(Math.max(1, total) * ROW) + "px");
     renderPrompts(list, results.map(index => preview(index, query)), active, turns.length);
     empty.textContent = turns.length ? "No matching prompts" : loader ? "Loading questions…" : "No questions found";
     empty.hidden = results.length > 0;
@@ -384,6 +401,7 @@
   function moveTo(position) {
     const max = scrollRange();
     const distance = Math.max(0, Math.min(max, position));
+    if (loader) loader.pendingScroll = Math.abs(distance - scrollPosition()) > 1;
     scroller.scrollTo({ top: reverseScroll ? distance - max : distance, behavior: "instant" });
   }
 
@@ -424,11 +442,10 @@
       else tail = spacer;
     }
     spacer.style.height = Math.min(scroller.clientHeight, spacer.offsetHeight + Math.ceil(extra)) + "px";
-    // Some virtual lists position all rows inside a fixed-height thread. A
-    // spacer inside that thread cannot extend the scroll range for the last jump.
-    if (!atStart && spacer.parentElement === lastThread && lastThread !== scroller &&
+    // A fixed-height virtual thread can ignore spacers at either end.
+    if (spacer.parentElement === lastThread && lastThread !== scroller &&
         scroller !== document.scrollingElement && scrollRange() <= range) {
-      if (reverseScroll) scroller.prepend(spacer);
+      if (atStart !== reverseScroll) scroller.prepend(spacer);
       else scroller.append(spacer);
     }
   }
@@ -445,36 +462,97 @@
     closeMenu();
     cancelJump();
     jumpKey = item.key;
-    // First seek by cached offset. Re-align to the actual element after mounting
-    // and after layout changes caused by the page rendering the selected turn.
-    const delays = [50, 100, 200, 350, 600, 1000, 1500];
+    const started = performance.now();
+    let settled = 0;
+    let lastSeek = 0;
+    let probes = 0;
+    let ranks;
+    let lower = { rank: 0, y: 0 };
+    let upper = { rank: turns.length, y: scroller.scrollHeight };
+
+    // After reflow the old pixel offset can land many screens away. Use the
+    // order of known questions to narrow the search as real rows appear.
+    function seek(now) {
+      if (!ranks) {
+        ranks = new Map(turns.map((turn, i) => [turn.key, i]));
+        lastSeek = now;
+        moveTo(item.offset - JUMP_GAP);
+        return;
+      }
+      const top = scrollTopEdge();
+      const position = scrollPosition();
+      const height = scroller.clientHeight;
+      let narrowed = false;
+      for (const turn of mounted) {
+        const rank = ranks.get(turn.key);
+        if (rank === undefined || rank === index) continue;
+        const rect = turn.node.getBoundingClientRect();
+        if (rect.bottom <= top || rect.top >= top + height) continue;
+        const y = position + rect.top - top;
+        if (rank < index && rank >= lower.rank && y > lower.y) {
+          lower = { rank, y };
+          narrowed = true;
+        } else if (rank > index && rank <= upper.rank && y < upper.y) {
+          upper = { rank, y };
+          narrowed = true;
+        }
+      }
+      if (!narrowed && now - lastSeek < 1500) return;
+      lastSeek = now;
+      if (narrowed) probes = 0;
+      const fraction = (index - lower.rank) / (upper.rank - lower.rank);
+      let estimate = lower.y + (upper.y - lower.y) * fraction;
+      // A very long answer may fill the entire viewport. Probe toward each
+      // end of the remaining interval until we see another question.
+      if (probes) {
+        const edge = probes % 2 ? upper.y : lower.y;
+        estimate = edge + (estimate - edge) / 2 ** Math.ceil(probes / 2);
+      }
+      probes++;
+      moveTo(estimate - height / 3);
+    }
+
     function align() {
+      if (jumpKey !== item.key) return;
+      if (dirty) syncRenderedQuestions();
       if (jumpKey !== item.key || !scroller?.isConnected) return;
+      const now = performance.now();
       const node = item.node?.isConnected && item.node;
-      if (node) {
+      if (!node) {
+        settled = 0;
+        seek(now);
+      } else {
         const prompt = node.matches(USER) ? node : node.querySelector(USER) || node;
         const delta = prompt.getBoundingClientRect().top - readingEdge(prompt);
         if (Math.abs(delta) > 1) {
+          settled = 0;
           const target = scrollPosition() + delta;
           if (target < -1) addRoom(-target, true);
           if (target > scrollRange() + 1) addRoom(target - scrollRange());
           moveTo(target);
+        } else {
+          // A remounted bubble can shift again as the answer above it renders.
+          settled ||= now;
+          if (now - settled >= 800) return cancelJump();
         }
-      } else {
-        moveTo(item.offset - JUMP_GAP);
       }
-      if (delays.length && (!node || delays.length >= 4)) jumpTimer = setTimeout(align, delays.shift());
-      else cancelJump();
+      if (now - started >= 12000) return cancelJump();
+      jumpTimer = setTimeout(align, now - started < 600 ? 80 : 160);
     }
     align();
   }
 
   function loadStatus() {
-    load.disabled = !scroller && !loader;
-    load.toggleAttribute("data-loading", Boolean(loader));
-    load.textContent = loader ? "Stop" : "Load all";
+    for (const button of [recent, load]) {
+      const running = loader?.button === button;
+      button.disabled = loader ? !running : !scroller;
+      button.toggleAttribute("data-loading", running);
+      const label = running ? "Stop" : button === recent ? "Load Last 25" : "Load All";
+      if (button.textContent !== label) button.textContent = label;
+      button.title = running ? "Stop loading and return to your place" :
+        button === recent ? "Show the latest 25 questions" : "Scan the whole chat for questions";
+    }
     if (!turns.length) empty.textContent = loader ? "Loading questions…" : "No questions found";
-    load.title = loader ? "Stop loading and return to your place" : "Scan the whole chat for questions";
     count.ariaLabel = loader ? "Loading questions" : "Questions";
   }
 
@@ -500,14 +578,39 @@
   function hasRenderedTurn() {
     const x = scroller.getBoundingClientRect().left + scroller.clientWidth / 2;
     const y = scrollTopEdge() + scroller.clientHeight / 2;
-    const row = document.elementFromPoint(x, y)?.closest(`${TARGET}, ${ASSISTANT}, [data-turn="assistant"]`);
+    const row = document.elementFromPoint(x, y)?.closest(`${TARGET}, ${ASSISTANT}, [data-turn="assistant"], [data-turn-role="assistant"]`);
     return row?.hasChildNodes() && scroller.contains(row);
   }
 
-  // Walk up from the reading position. If we started in the middle, also
-  // walk down from that same position. The normal observer indexes each batch.
-  function startLoading() {
-    if (loader || !scroller || document.hidden) return;
+  function hasRenderedQuestion() {
+    const top = scrollTopEdge();
+    // Ignore rows near the bottom that overlap the previous viewport.
+    const middle = top + scroller.clientHeight / 2;
+    return mounted.some(item => {
+      const box = item.node.getBoundingClientRect();
+      return box.top >= top && box.top < middle && box.height;
+    });
+  }
+
+  // Count only questions reached on this pass. A long chat can keep distant
+  // rows mounted or have older entries cached from a different reading position.
+  function reachedRecentLimit(saved) {
+    if (!saved.visited) return false;
+    const top = scrollTopEdge();
+    const bottom = top + scroller.clientHeight;
+    for (let i = mounted.length - 1; i >= 0; i--) {
+      const item = mounted[i];
+      const box = item.node.getBoundingClientRect();
+      if (box.bottom <= top) break;
+      if (box.top < bottom && box.height) saved.visited.add(item.key);
+      if (saved.visited.size >= RECENT_LIMIT) return true;
+    }
+    return false;
+  }
+
+  // Both scans start at the newest end, then make one overlapping pass up.
+  function startLoading(button) {
+    if (loader || !scroller) return;
     syncRenderedQuestions();
     if (!scroller) return;
     cancelJump();
@@ -516,27 +619,43 @@
     const range = scrollRange();
     const anchor = turns.findLast(item => item.node && item.offset <= position) ||
       turns.find(item => item.node);
+    recentOnly = button === recent;
     const saved = {
-      chat: conversation, anchor, inset: position - (anchor?.offset || 0),
+      button, chat: conversation, anchor, inset: position - (anchor?.offset || 0),
       atBottom: range - position < 3, fromBottom: range - position,
-      seeking: true, range, waitUntil: 0
+      seeking: false, range, waitUntil: 0, visited: recentOnly ? new Set() : null
     };
     loader = saved;
     setPinned(true);
     loadStatus();
+    refreshList();
 
-    let lastPosition = position;
+    let lastPosition = range;
     let lastRange = range;
     let lastCount = turns.length;
     let quietSince = performance.now();
     let retried = false;
 
+    function later(delay = 140) {
+      saved.timer = setTimeout(step, delay);
+    }
+
     function step() {
-      if (loader !== saved || document.hidden) return;
-      if (dirty) syncRenderedQuestions();
+      if (loader !== saved) return;
+      // Chrome can suspend animation frames in a background tab. Flush pending
+      // DOM mutations from the scan timer instead of waiting for the next paint.
+      if (dirty || (document.hidden && frame)) syncRenderedQuestions();
       if (loader !== saved) return;
       if (!scroller?.isConnected) return finishLoading(false);
 
+      // Scroll events can also be deferred until paint. Notify the chat's
+      // scroll listeners once if a real movement received no event.
+      if (document.hidden && saved.pendingScroll) {
+        saved.pendingScroll = false;
+        const target = scroller === document.scrollingElement ? document : scroller;
+        target.dispatchEvent(new Event("scroll"));
+        return later();
+      }
       const pos = scrollPosition();
       const max = scrollRange();
       const added = max - lastRange;
@@ -548,49 +667,63 @@
       lastPosition = pos;
       lastRange = max;
       lastCount = turns.length;
-
+      let quiet = now - quietSince;
       const stride = scroller.clientHeight * 0.8;
-      const atEdge = saved.seeking ? pos < 3 : max - pos < 3;
-      const quiet = now - quietSince;
-      if (!atEdge) {
-        if (quiet > 8000) return finishLoading(true);
-        // The observer releases this wait when the new rows arrive. Allow
-        // scrolling through a long answer even when no new questions appear.
-        if (now >= saved.waitUntil || hasRenderedTurn()) {
-          saved.waitUntil = now + 1500;
-          moveTo(pos + (saved.seeking ? -stride : stride));
+      const busy = () => lastThread.matches('[aria-busy="true"]') ||
+        lastThread.querySelector('[aria-busy="true"]');
+
+      if (!saved.seeking) {
+        // Follow newly appended batches before counting backwards.
+        if (max - pos > 2) {
+          if (quiet > 8000) return finishLoading(true);
+          moveTo(max);
+          return later();
         }
-      } else if (saved.seeking && added > 1) {
-        // Some chats prepend a batch without moving scrollTop. Walk that batch too.
+        if (quiet < (saved.atBottom ? 200 : 2200) || (quiet < 8000 && busy())) return later();
+        saved.seeking = true;
+        saved.range = max;
+        quietSince = now;
+        quiet = 0;
+      } else if (pos < 3 && added > 1) {
+        // Some chats prepend a batch without adjusting scrollTop.
         moveTo(added);
-      } else if (quiet >= 1400) {
-        const busy = lastThread.matches('[aria-busy="true"]') || lastThread.querySelector('[aria-busy="true"]');
-        if (!busy && !retried && max > 3) {
-          // Re-enter the edge once in case the first scroll did not fetch history.
-          retried = true;
-          moveTo(saved.seeking ? stride : max - stride);
-        } else if (quiet >= (busy ? 8000 : 2200)) {
-          if (!saved.seeking || saved.atBottom || !max) return finishLoading(true);
-          saved.seeking = false;
-          retried = false;
+        return later();
+      }
+
+      if (reachedRecentLimit(saved)) return finishLoading(true);
+      // A suspended virtual list can leave only the previous viewport mounted.
+      // Keep our place until the chat renders this section or the tab returns.
+      if ((document.hidden || now < saved.waitUntil) && !hasRenderedTurn()) {
+        if (document.hidden && !hasRenderedQuestion()) {
           quietSince = now;
-          moveTo(savedPosition(saved));
+          return later(750);
+        }
+        if (pos >= 3 && now < saved.waitUntil) return later();
+      }
+      if (pos >= 3) {
+        if (quiet > 8000) return finishLoading(true);
+        saved.waitUntil = now + 1500;
+        moveTo(pos - stride);
+      } else if (quiet >= 1400) {
+        const loading = busy();
+        if (!loading && !retried && max > 3) {
+          retried = true;
+          moveTo(stride);
+        } else if (quiet >= (loading ? 8000 : 2200)) {
+          return finishLoading(true);
         }
       }
-      saved.timer = setTimeout(step, 140);
+      later();
     }
 
     saved.visibility = () => {
       clearTimeout(saved.timer);
       quietSince = performance.now();
-      if (!document.hidden) step();
+      later();
     };
     document.addEventListener("visibilitychange", saved.visibility);
-    // Starting at the top still needs a scroll event to trigger older history.
-    if (position < 3 && range > 3) {
-      moveTo(scroller.clientHeight * 0.5);
-      saved.timer = setTimeout(step, 225);
-    } else step();
+    moveTo(range);
+    later();
   }
 
   function dismissOutside(event) {
@@ -601,6 +734,9 @@
 
   function interrupt(event) {
     if (!loader && !jumpKey) return;
+    // Switching tabs with a keyboard shortcut should not cancel a scan.
+    if (event.type === "keydown" && (event.ctrlKey || event.metaKey || event.altKey ||
+        ["Shift", "Alt", "Control", "Meta"].includes(event.key))) return;
     if (event.composedPath().includes(host)) return;
     cancelJump();
     finishLoading(true);
@@ -614,7 +750,9 @@
 
   rail.addEventListener("pointerenter", () => clearTimeout(hoverTimer));
   trigger.addEventListener("pointerenter", openMenu);
-  load.addEventListener("click", () => loader ? finishLoading(true) : startLoading());
+  for (const button of [recent, load]) {
+    button.addEventListener("click", () => loader ? finishLoading(true) : startLoading(button));
+  }
   trigger.addEventListener("click", () => {
     if (isPinned()) return setPinned(false);
     openMenu();
@@ -701,6 +839,7 @@
 
   function schedule(event) {
     if (event?.type !== "scroll") layoutChanged = true;
+    else if (loader) loader.pendingScroll = false;
     if (!frame) frame = requestAnimationFrame(update);
   }
 
@@ -736,6 +875,8 @@
       removeTail();
       closeMenu();
       turns = [];
+      mounted = [];
+      recentOnly = false;
     }
     const anchor = viewport.scrollTop >= ROW ? turns[results[Math.floor(viewport.scrollTop / ROW)]] : null;
     lastThread = thread;
